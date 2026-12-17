@@ -948,16 +948,27 @@ class CreationGeneration(GenerationRuntime):
                 if active[0] != fingerprint:
                     raise ProjectError('该 commandId 已用于不同输入，请使用新的命令标识。', 409, code='command_conflict')
                 return await asyncio.shield(active[1])
+            async def recover_replayed(receipt):
+                for job_id in receipt.jobIds:
+                    job = await retry_storage_lock(self.get_job, str(command.projectId), str(job_id))
+                    if job is not None and (
+                        job.status == 'queued'
+                        or job.status == 'interrupted' and job.recovery in {'remote', 'download', 'local'}
+                    ):
+                        await self.recover(str(command.projectId), str(job_id))
             async def submit():
                 try:
                     replay = await retry_storage_lock(self.projects.replay, command)
                     if replay is not None:
+                        await recover_replayed(replay)
                         return replay
                     prepared = {}
                     receipt = await retry_storage_lock(
                         self.prepare, command, session=session, source=source,
                         agent_origin=agent_origin, consent_job_id=consent_job_id, _prepared=prepared)
-                    if not prepared.get('replayed'):
+                    if prepared.get('replayed'):
+                        await recover_replayed(receipt)
+                    else:
                         for job_id in receipt.jobIds:
                             await self.recover(str(command.projectId), str(job_id))
                     return receipt

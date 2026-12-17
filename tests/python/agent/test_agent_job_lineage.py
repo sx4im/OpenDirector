@@ -411,6 +411,29 @@ async def test_concurrent_cli_generation_submit_replay_returns_the_same_receipt(
 
 
 @pytest.mark.anyio
+async def test_prepare_then_execute_starts_a_queued_job_once(project):
+    store, pid, session = project
+    provider = Provider()
+    runner, tools, config = stack(project, provider)
+    arguments = stable_submission(project, config, prompt='prepared job')
+    operation_id = uuid4()
+    call = f'cli:{operation_id}'
+    command = parse_command({**arguments, 'projectId': pid, 'commandId': str(operation_id)})
+    prepared = runner.prepare(command, session=session, source='agent', agent_origin=(uuid4(), call))
+    assert prepared.status == 'accepted'
+    [queued] = store.snapshot(pid).jobs
+    assert queued.status == 'queued'
+    assert not provider.calls
+    replayed = await runner.execute(command, session=session, source='agent', agent_origin=(uuid4(), call))
+    await settled(runner)
+    await runner.close()
+    assert replayed == prepared
+    [job] = store.snapshot(pid).jobs
+    assert job.status == 'succeeded'
+    assert len(provider.calls) == 1
+
+
+@pytest.mark.anyio
 async def test_upgraded_legacy_cli_job_reports_its_turn_scoped_command_id(project):
     store, pid, session = project
     runner, tools, config = stack(project, Provider())
