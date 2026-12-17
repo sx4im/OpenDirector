@@ -1705,8 +1705,14 @@ def _verify_live_import_replay(client, file, operation):
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     if asset.get("fingerprint") != "sha256:" + digest.hexdigest():
-        raise ProjectError(
-            "Operation ID was already used with different file content.", 409, code="command_conflict",
+        from opendirector.agent.gateway import (
+            COMMAND_CONFLICT_ZH, _command_conflict_guidance, _command_conflict_receipt_command,
+        )
+        call_id = f"cli:{operation}"
+        raise _CliCallError(
+            COMMAND_CONFLICT_ZH, 409, code="command_conflict",
+            guidance=_command_conflict_guidance(call_id),
+            receipt_command=_command_conflict_receipt_command(call_id),
         )
 
 

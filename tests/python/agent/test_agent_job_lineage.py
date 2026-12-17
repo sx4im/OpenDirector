@@ -311,6 +311,67 @@ async def test_cli_generation_submit_replay_leaves_failed_jobs_unchanged(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(('mode', 'recovery', 'resume_allowed'), [
+    ('fail', 'review', False),
+    ('submit-not-sent', 'submit', True),
+])
+async def test_concurrent_cli_generation_submit_keeps_one_failed_job(
+    project, mode, recovery, resume_allowed,
+):
+    store, pid, session = project
+    provider = Provider(mode)
+    runner, tools, config = stack(project, provider)
+    arguments = stable_submission(project, config)
+    operation_id = uuid4()
+    call = f'cli:{operation_id}'
+    commands = [parse_command({**arguments, 'projectId': pid, 'commandId': str(operation_id)}) for _ in range(2)]
+    first, second = await asyncio.gather(*(
+        runner.execute(command, session=session, source='agent', agent_origin=(uuid4(), call))
+        for command in commands
+    ))
+    await settled(runner)
+    assert first == second
+    [job] = store.snapshot(pid).jobs
+    assert (job.status, job.recovery, job.resumeAllowed) == ('failed', recovery, resume_allowed)
+    assert len(provider.calls) == 1
+    before_job = job.model_dump(mode='json')
+    before_files = commit_files(store)
+    replay = await runner.execute(commands[0], session=session, source='agent', agent_origin=(uuid4(), call))
+    await settled(runner)
+    await runner.close()
+    assert replay == first
+    [after] = store.snapshot(pid).jobs
+    assert after.model_dump(mode='json') == before_job
+    assert len(provider.calls) == 1
+    assert commit_files(store) == before_files
+
+
+@pytest.mark.anyio
+async def test_concurrent_cli_generation_submit_replay_returns_the_same_receipt(project):
+    store, pid, session = project
+    provider = Provider()
+    runner, tools, config = stack(project, provider)
+    arguments = stable_submission(project, config, prompt='concurrent success')
+    operation_id = uuid4()
+    call = f'cli:{operation_id}'
+    commands = [parse_command({**arguments, 'projectId': pid, 'commandId': str(operation_id)}) for _ in range(2)]
+    first, second = await asyncio.gather(*(
+        runner.execute(command, session=session, source='agent', agent_origin=(uuid4(), call))
+        for command in commands
+    ))
+    await settled(runner)
+    replay_first, replay_second = await asyncio.gather(*(
+        runner.execute(command, session=session, source='agent', agent_origin=(uuid4(), call))
+        for command in commands
+    ))
+    await settled(runner)
+    await runner.close()
+    assert first == second == replay_first == replay_second
+    assert first.status == 'accepted' and len(store.snapshot(pid).jobs) == 1
+    assert len(provider.calls) == 1
+
+
+@pytest.mark.anyio
 async def test_upgraded_legacy_cli_job_reports_its_turn_scoped_command_id(project):
     store, pid, session = project
     runner, tools, config = stack(project, Provider())

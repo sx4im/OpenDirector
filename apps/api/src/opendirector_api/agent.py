@@ -130,16 +130,26 @@ def revision_error(messages, revision_of):
     return None
 
 
-def _job_command_id(turn_id: UUID, call_id: str, job=None) -> UUID:
+def _job_command_id(turn_id: UUID, call_id: str, job=None, *, receipt_ids=()) -> UUID:
     candidate = agent_call_command_id(turn_id, call_id)
-    if job is not None:
-        legacy = agent_command_id(turn_id, call_id)
-        if candidate != legacy and job.id == uuid5(legacy, 'job'):
+    legacy = agent_command_id(turn_id, call_id)
+    if candidate != legacy:
+        if job is not None and job.id == uuid5(legacy, 'job'):
+            return legacy
+        if str(legacy) in receipt_ids:
             return legacy
     return candidate
 
 
-def inherited_jobs(messages, revision_of, jobs=()):
+def _committed_command_ids(directory) -> set[str]:
+    commits = child(directory, 'commits')
+    try:
+        return {file.stem for file in commits.glob('*.json')}
+    except OSError:
+        return set()
+
+
+def inherited_jobs(messages, revision_of, jobs=(), *, receipt_ids=()):
     """Jobs the replaced turn already had accepted, so a retry does not repeat them.
 
     The command id is the idempotency key the host derives from the turn and call,
@@ -161,10 +171,11 @@ def inherited_jobs(messages, revision_of, jobs=()):
         return []
     turn = UUID(revision_of)
     by_call = {str(job.agentCallId): job for job in jobs if str(job.agentRunId) == revision_of}
+    receipts = {str(value) for value in receipt_ids}
     snapshot = []
     for tool in reply.get('tools', []):
         job = by_call.get(str(tool.get('id')))
-        snapshot.append({'commandId': str(_job_command_id(turn, tool.get('id'), job)),
+        snapshot.append({'commandId': str(_job_command_id(turn, tool.get('id'), job, receipt_ids=receipts)),
                          'callId': tool.get('id'), 'name': tool.get('name'),
                          'jobId': str(job.id) if job else None})
     return snapshot
@@ -316,8 +327,10 @@ class Conversations:
                     blocked = revision_error(value['messages'], str(revision_of))
                     if blocked:
                         raise ProjectError(blocked, 409)
-                    begin['inheritedJobs'] = inherited_jobs(value['messages'], str(revision_of),
-                        self.projects._current(None, project_id, directory, manifest).snapshot.jobs)
+                    begin['inheritedJobs'] = inherited_jobs(
+                        value['messages'], str(revision_of),
+                        self.projects._current(None, project_id, directory, manifest).snapshot.jobs,
+                        receipt_ids=_committed_command_ids(directory))
                 if before_begin is not None:
                     before_begin()
                 value['messages'].append(begin)
@@ -407,8 +420,10 @@ class Conversations:
                 blocked = revision_error(value['messages'], str(revision_of))
                 if blocked:
                     raise ProjectError(blocked, 409)
-                message['inheritedJobs'] = inherited_jobs(value['messages'], str(revision_of),
-                    self.projects._current(None, project_id, directory, manifest).snapshot.jobs)
+                message['inheritedJobs'] = inherited_jobs(
+                    value['messages'], str(revision_of),
+                    self.projects._current(None, project_id, directory, manifest).snapshot.jobs,
+                    receipt_ids=_committed_command_ids(directory))
             if 'queueSeq' in value:
                 value['_queueSeq'] = value.pop('queueSeq')
             value['_queueSeq'] = value.get('_queueSeq', 0) + 1

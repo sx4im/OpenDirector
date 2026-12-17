@@ -1192,7 +1192,8 @@ def test_cli_main_preserves_command_conflict_guidance_and_receipt_command_end_to
     asyncio.run(exercise())
 
 
-def test_live_cli_asset_import_verifies_content_on_cross_turn_replay(tmp_path):
+@pytest.mark.parametrize("language", ["en-US", "zh-CN"])
+def test_live_cli_asset_import_verifies_content_on_cross_turn_replay(tmp_path, language):
     import asyncio
     import tempfile
     from opendirector.agent.cli_transport import turn_environment
@@ -1224,7 +1225,7 @@ def test_live_cli_asset_import_verifies_content_on_cross_turn_replay(tmp_path):
             gateway.execution_directory = work
             with tempfile.TemporaryDirectory(prefix="od-cli-import-") as sock_dir:
                 async with turn_environment(work, gateway, queue, Path(sock_dir)) as env:
-                    run_env = {**env, "OPENDIRECTOR_LANGUAGE": "en-US"}
+                    run_env = {**env, "OPENDIRECTOR_LANGUAGE": language}
                     return await asyncio.to_thread(subprocess.run,
                         [sys.executable, "-m", "opendirector.cli", "--project", str(project_id),
                          "--operation-id", op_id, "asset", "import", "clip.txt", "--kind", "text"],
@@ -1241,7 +1242,15 @@ def test_live_cli_asset_import_verifies_content_on_cross_turn_replay(tmp_path):
         conflict = await run_turn("third", "changed bytes")
         assert conflict.returncode == 1, conflict.stdout + conflict.stderr
         body = json.loads(conflict.stdout)
+        expected_cmd = f"opendirector receipt show {op_id}"
         assert body["code"] == "command_conflict"
+        assert body["receiptCommand"] == expected_cmd
+        assert expected_cmd in body["guidance"]
+        if language == "en-US":
+            assert expected_cmd in body["error"]
+            assert "工具调用" not in body["error"]
+        else:
+            assert body["error"].startswith("工具调用标识被用于不同输入。")
         assert len(projects.snapshot(project_id).assets) == 1
 
     asyncio.run(exercise())

@@ -842,7 +842,10 @@ class CreationGeneration(GenerationRuntime):
                 self.voices.validate_selection(voice_config, prepared_spec.parameters.voice, prepared_spec.parameters.voiceSelection)
             except (ValueError, ProjectError) as error:
                 voice_failure = error
+        created = False
         def accept(before):
+            nonlocal created
+            created = True
             data = before.model_dump(mode='json')
             spec_data = CreationCanvas._get(data, 'generation_spec', command.payload.specId)
             if sum(j.inputSnapshot.spec.id == command.payload.specId and j.status in {'queued', 'running'} for j in before.jobs) >= 8:
@@ -908,7 +911,7 @@ class CreationGeneration(GenerationRuntime):
             return ProjectSnapshot.model_validate(data)
         receipt = self.projects.commit(command, accept, session=session, source=source)
         if _prepared is not None:
-            _prepared['replayed'] = False
+            _prepared['replayed'] = not created
         return receipt
 
     async def execute(self, command, *, session=None, source='ui', agent_origin=None, consent_job_id=None):
@@ -942,24 +945,23 @@ class CreationGeneration(GenerationRuntime):
             active = self.accepting.get(key)
             if active is not None and not active.done():
                 return await asyncio.shield(active)
-            replay = await retry_storage_lock(self.projects.replay, command)
-            if replay is not None:
-                return replay
-            prepared = {}
-            pending = asyncio.create_task(retry_storage_lock(
-                self.prepare, command, session=session, source=source, agent_origin=agent_origin,
-                consent_job_id=consent_job_id, _prepared=prepared))
-            async def finish():
+            async def submit():
                 try:
-                    receipt = await pending
+                    replay = await retry_storage_lock(self.projects.replay, command)
+                    if replay is not None:
+                        return replay
+                    prepared = {}
+                    receipt = await retry_storage_lock(
+                        self.prepare, command, session=session, source=source,
+                        agent_origin=agent_origin, consent_job_id=consent_job_id, _prepared=prepared)
                     if not prepared.get('replayed'):
                         for job_id in receipt.jobIds:
                             await self.recover(str(command.projectId), str(job_id))
                     return receipt
                 finally:
                     self.accepting.pop(key, None)
-            # The continuation outlives a disconnected HTTP request.
-            continuation = asyncio.create_task(finish())
+            # Register the shared continuation before any await so concurrent retries join it.
+            continuation = asyncio.create_task(submit())
             continuation.add_done_callback(lambda future: future.exception() if not future.cancelled() else None)
             self.accepting[key] = continuation
             return await asyncio.shield(continuation)
