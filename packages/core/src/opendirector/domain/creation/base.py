@@ -79,6 +79,21 @@ def agent_command_id(run_id: UUID, call_id: str) -> UUID:
     return uuid5(run_id, call_id)
 
 
+def agent_call_command_id(run_id: UUID, call_id: str) -> UUID:
+    """Idempotency key for one Agent tool call across transports.
+
+    A business CLI call carries its caller-supplied operation UUID as ``cli:<uuid>``;
+    keeping that UUID lets the same operation replay across turns and match the HTTP
+    path. Other calls, and malformed CLI call IDs, remain turn-scoped UUID5 identities.
+    """
+    if call_id.startswith('cli:'):
+        try:
+            return UUID(call_id.removeprefix('cli:'))
+        except ValueError:
+            pass
+    return agent_command_id(run_id, call_id)
+
+
 def unique(values, label):
     if len(values) != len(set(values)):
         raise ValueError(f'Duplicate {label}')

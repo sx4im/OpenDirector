@@ -1689,11 +1689,35 @@ def asset_import(ctx: typer.Context,
         raise typer.Exit(1)
 
 
+def _verify_live_import_replay(client, file, operation):
+    try:
+        receipt = client.query("receipt.get", objectId=str(operation))
+    except ProjectError as error:
+        if error.code == "missing_receipt":
+            return
+        raise
+    created = next((item for item in receipt.get("changed", []) if item.get("objectType") == "asset"), None)
+    if created is None:
+        return
+    asset = client.query("object.get", objectId=created["id"])
+    digest = sha256()
+    with file.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if asset.get("fingerprint") != "sha256:" + digest.hexdigest():
+        raise ProjectError(
+            "Operation ID was already used with different file content.", 409, code="command_conflict",
+        )
+
+
 def import_local_file(client, file, kind, name, operation=None, handle=None, *, source_item_id=None, source_asset_id=None):
     if client.live:
         artifact_payload = {"path": str(file), "name": name or file.name, "expectedKind": kind}
         if source_item_id is not None:
             artifact_payload.update(sourceItemId=str(source_item_id), sourceAssetId=str(source_asset_id))
+        operation = operation or getattr(client, "operation_id", None)
+        if operation is not None:
+            _verify_live_import_replay(client, file, operation)
         return client.execute("artifact.publish", artifact_payload, identity=operation)
     operation = operation or client.operation_id or uuid4()
     handle = handle or operation
@@ -1704,7 +1728,7 @@ def import_local_file(client, file, kind, name, operation=None, handle=None, *, 
         command = parse_command({"type": "asset.import", "commandId": operation,
                                  "projectId": client.project, "payload": payload})
         if receipt["inputFingerprint"] != command_fingerprint(command):
-            raise ProjectError("Operation ID was already used with different import arguments.")
+            raise ProjectError("Operation ID was already used with different import arguments.", 409, code="command_conflict")
         created = next((item for item in receipt["changed"] if item["objectType"] == "asset"), None)
         if created:
             asset = client.request("GET", client.path(f"/assets/{created['id']}"))
@@ -1713,7 +1737,7 @@ def import_local_file(client, file, kind, name, operation=None, handle=None, *, 
                 for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                     digest.update(chunk)
             if asset["fingerprint"] != "sha256:" + digest.hexdigest():
-                raise ProjectError("Operation ID was already used with different file content.")
+                raise ProjectError("Operation ID was already used with different file content.", 409, code="command_conflict")
         return receipt
     if previous.status_code != 404:
         raise ProjectError(previous.text, previous.status_code)

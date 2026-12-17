@@ -813,9 +813,11 @@ class CreationGeneration(GenerationRuntime):
                    originItemId=payload.originItemId, previousJobId=unknown or payload.previousJobId,
                    **({'agentRunId': agent_origin[0], 'agentCallId': agent_origin[1]} if agent_origin else {}))
 
-    def prepare(self, command, *, session=None, source='ui', agent_origin=None, consent_job_id=None):
+    def prepare(self, command, *, session=None, source='ui', agent_origin=None, consent_job_id=None, _prepared=None):
         replay = self.projects.replay(command)
         if replay is not None:
+            if _prepared is not None:
+                _prepared['replayed'] = True
             return replay
         # Voice registries are remote services. Probe outside the catalog/file
         # transaction, then compare the exact spec and private configuration
@@ -904,7 +906,10 @@ class CreationGeneration(GenerationRuntime):
             job = Job.model_validate({**stub.model_dump(), 'adapterParameters': parameters, 'execution': self._execution(effective_spec.kind, parameters, config, resolved)})
             data['jobs'].append(job.model_dump(mode='json'))
             return ProjectSnapshot.model_validate(data)
-        return self.projects.commit(command, accept, session=session, source=source)
+        receipt = self.projects.commit(command, accept, session=session, source=source)
+        if _prepared is not None:
+            _prepared['replayed'] = False
+        return receipt
 
     async def execute(self, command, *, session=None, source='ui', agent_origin=None, consent_job_id=None):
         if command.type in {'pipeline.start', 'pipeline.pause', 'pipeline.resume',
@@ -933,21 +938,30 @@ class CreationGeneration(GenerationRuntime):
                                   inputFingerprint=fingerprint, status='applied',
                                   pipelineExecutionId=execution['executionId'])
         if command.type == 'generation.submit':
+            key = (str(command.projectId), str(command.commandId))
+            active = self.accepting.get(key)
+            if active is not None and not active.done():
+                return await asyncio.shield(active)
+            replay = await retry_storage_lock(self.projects.replay, command)
+            if replay is not None:
+                return replay
+            prepared = {}
             pending = asyncio.create_task(retry_storage_lock(
                 self.prepare, command, session=session, source=source, agent_origin=agent_origin,
-                consent_job_id=consent_job_id))
+                consent_job_id=consent_job_id, _prepared=prepared))
             async def finish():
                 try:
                     receipt = await pending
-                    for job_id in receipt.jobIds:
-                        await self.recover(str(command.projectId), str(job_id))
+                    if not prepared.get('replayed'):
+                        for job_id in receipt.jobIds:
+                            await self.recover(str(command.projectId), str(job_id))
                     return receipt
                 finally:
-                    self.accepting.pop((str(command.projectId), str(command.commandId)), None)
+                    self.accepting.pop(key, None)
             # The continuation outlives a disconnected HTTP request.
             continuation = asyncio.create_task(finish())
             continuation.add_done_callback(lambda future: future.exception() if not future.cancelled() else None)
-            self.accepting[(str(command.projectId), str(command.commandId))] = continuation
+            self.accepting[key] = continuation
             return await asyncio.shield(continuation)
         if command.type not in {'job.cancel', 'job.recover'}:
             raise ProjectError('无效的任务命令。')

@@ -1192,6 +1192,61 @@ def test_cli_main_preserves_command_conflict_guidance_and_receipt_command_end_to
     asyncio.run(exercise())
 
 
+def test_live_cli_asset_import_verifies_content_on_cross_turn_replay(tmp_path):
+    import asyncio
+    import tempfile
+    from opendirector.agent.cli_transport import turn_environment
+    from opendirector.agent.context import RunContext
+    from opendirector.agent.gateway import ToolGateway
+    from opendirector.agent.tools import AgentTools
+    from opendirector.domain.creation.commands import parse_command
+    from opendirector.infrastructure.creation_projects import CreationProjects
+
+    projects = CreationProjects(LocalProjects(tmp_path))
+    project_id, session = uuid4(), str(uuid4())
+    projects.execute(parse_command(dict(
+        commandId=uuid4(), projectId=project_id, type="project.create", payload={"name": "Import replay"},
+    )), source="ui")
+    projects.open(project_id, session)
+    business = AgentTools(projects, None, ModelConfigs(tmp_path))
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def exercise():
+        op_id = str(uuid4())
+
+        async def run_turn(name, content):
+            work = tmp_path / name
+            work.mkdir()
+            (work / "clip.txt").write_text(content)
+            run = RunContext(runtime="codex", project_id=project_id, turn_id=uuid4(), session=session,
+                             directory=tmp_path, config=None, messages=[], selected_skills=[])
+            gateway = ToolGateway(business, run)
+            gateway.execution_directory = work
+            with tempfile.TemporaryDirectory(prefix="od-cli-import-") as sock_dir:
+                async with turn_environment(work, gateway, queue, Path(sock_dir)) as env:
+                    run_env = {**env, "OPENDIRECTOR_LANGUAGE": "en-US"}
+                    return await asyncio.to_thread(subprocess.run,
+                        [sys.executable, "-m", "opendirector.cli", "--project", str(project_id),
+                         "--operation-id", op_id, "asset", "import", "clip.txt", "--kind", "text"],
+                        cwd=str(work), env=run_env, capture_output=True, text=True, timeout=60)
+
+        first = await run_turn("first", "same bytes")
+        assert first.returncode == 0, first.stdout + first.stderr
+        first_receipt = json.loads(first.stdout)
+        replay = await run_turn("second", "same bytes")
+        assert replay.returncode == 0, replay.stdout + replay.stderr
+        assert json.loads(replay.stdout) == first_receipt
+        assert len(projects.snapshot(project_id).assets) == 1
+
+        conflict = await run_turn("third", "changed bytes")
+        assert conflict.returncode == 1, conflict.stdout + conflict.stderr
+        body = json.loads(conflict.stdout)
+        assert body["code"] == "command_conflict"
+        assert len(projects.snapshot(project_id).assets) == 1
+
+    asyncio.run(exercise())
+
+
 def test_cli_main_preserves_http_duplicate_project_id_command_conflict_message(tmp_path, monkeypatch, capsys):
     local = LocalProjects(tmp_path)
     api = TestClient(create_app(local), headers={"X-OpenDirector-Request": "1"})

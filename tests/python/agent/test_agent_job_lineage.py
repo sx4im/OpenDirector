@@ -17,10 +17,12 @@ from opendirector.application.creation.creation_generation import CreationGenera
 from opendirector.domain.creation.base import agent_command_id
 from opendirector.domain.creation.generation import Job
 from opendirector.domain.creation.commands import parse_command
+from opendirector.domain.generation import GenerationError, GenerationFailure
 from opendirector.domain.projects import ProjectError
 from opendirector.infrastructure.creation_projects import CreationProjects
 from opendirector.infrastructure.local_projects import LocalProjects
 from opendirector.infrastructure.model_configs import ModelConfigs
+from opendirector_api import agent as agent_api
 from opendirector_api.agent import Conversations
 from opendirector_api.main import create_app
 from test_creation_canvas_service import media, project, send, ver  # noqa: F401  (project is a fixture)
@@ -49,6 +51,11 @@ class Provider:
             await self.release.wait()
         if self.mode == 'fail':
             raise ProjectError('provider exploded', 400)
+        if self.mode == 'submit-not-sent':
+            raise GenerationError(GenerationFailure(
+                category='temporary', stage='submit', providerCode='submission_not_sent',
+                message='rate limited', suggestion='retry later',
+            ))
         return 'md', b'generated'
 
 
@@ -75,6 +82,21 @@ async def submit(tools, project, config, turn, call, before=None):
     if before:
         before()
     return await tools.execute(pid, turn, session, call, 'execute_command', arguments, [], None)
+
+
+def stable_submission(project, config, prompt='cross-turn generation'):
+    store, pid, session = project
+    item, spec = media(project, 'text')
+    changed = spec.model_copy(update={'prompt': prompt, 'modelConfigId': UUID(config['id'])})
+    assert send(store, pid, 'generationSpec.update', session=session,
+                versions=[ver('generation_spec', spec)], spec=changed).status == 'applied'
+    snapshot = store.snapshot(pid)
+    spec = next(s for s in snapshot.generationSpecs if s.id == spec.id)
+    item = next(i for i in snapshot.canvasItems if i.id == item.id)
+    return dict(type='generation.submit',
+                payload=dict(specId=str(spec.id), expectedSpecRevision=spec.revision, originItemId=str(item.id)),
+                expectedVersions=json.loads(json.dumps([
+                    ver('generation_spec', spec), ver('canvas_item', item)], default=str)))
 
 
 def lineage_client(store):
@@ -209,7 +231,7 @@ async def test_auto_recovers_committed_write_on_first_read_after_lost_receipt(pr
         assert current['stage'] == 'interrupted' and not current['pendingWrites']
         assert current['plan']['steps'][0]['status'] == 'completed'
         receipt, = current['acceptedReceipts']
-        assert receipt['receipt'] == restored.receipt(pid, agent_command_id(turn, call)).model_dump(mode='json')
+        assert receipt['receipt'] == restored.receipt(pid, UUID(call.removeprefix('cli:'))).model_dump(mode='json')
         assert reopened.public_state(pid, conversation)['tasks'] == [current]
         assert len(provider.calls) == len(restored.snapshot(pid).jobs) == (1 if kind == 'generation.submit' else 0)
     finally:
@@ -226,7 +248,7 @@ async def test_agent_job_origin_matches_the_committed_receipt(project):
     await settled(runner)
     await runner.close()
     assert receipt['status'] == 'accepted'
-    command_id = agent_command_id(turn, call)
+    command_id = UUID(call.removeprefix('cli:'))
     assert UUID(receipt['commandId']) == command_id
     job = store.snapshot(pid).jobs[0]
     # Job -> Turn: stored on the job itself.
@@ -235,6 +257,88 @@ async def test_agent_job_origin_matches_the_committed_receipt(project):
     assert receipt['jobIds'] == [str(job.id)] == [str(j) for j in store.receipt(pid, command_id).jobIds]
     assert job.id == uuid5(command_id, 'job')
     assert job.status == 'succeeded'
+
+
+@pytest.mark.anyio
+async def test_cli_generation_submit_replays_across_turns_without_another_job_or_provider_call(project):
+    store, pid, session = project
+    provider = Provider()
+    runner, tools, config = stack(project, provider)
+    arguments = stable_submission(project, config)
+    operation_id = uuid4()
+    call = f'cli:{operation_id}'
+    first = await tools.execute(pid, uuid4(), session, call, 'execute_command', arguments, [], None)
+    await settled(runner)
+    assert first['status'] == 'accepted' and first['commandId'] == str(operation_id)
+    replay = await tools.execute(pid, uuid4(), session, call, 'execute_command', arguments, [], None)
+    await settled(runner)
+    await runner.close()
+    assert replay == first
+    assert len(store.snapshot(pid).jobs) == 1
+    assert len(provider.calls) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(('mode', 'recovery', 'resume_allowed'), [
+    ('fail', 'review', False),
+    ('submit-not-sent', 'submit', True),
+])
+async def test_cli_generation_submit_replay_leaves_failed_jobs_unchanged(
+    project, mode, recovery, resume_allowed,
+):
+    store, pid, session = project
+    provider = Provider(mode)
+    runner, tools, config = stack(project, provider)
+    arguments = stable_submission(project, config)
+    operation_id = uuid4()
+    call = f'cli:{operation_id}'
+    first = await tools.execute(pid, uuid4(), session, call, 'execute_command', arguments, [], None)
+    await settled(runner)
+    [job] = store.snapshot(pid).jobs
+    assert (job.status, job.recovery, job.resumeAllowed) == ('failed', recovery, resume_allowed)
+    assert len(provider.calls) == 1
+    before_job = job.model_dump(mode='json')
+    before_files = commit_files(store)
+
+    replay = await tools.execute(pid, uuid4(), session, call, 'execute_command', arguments, [], None)
+    await settled(runner)
+    await runner.close()
+    assert replay == first
+    [after] = store.snapshot(pid).jobs
+    assert after.model_dump(mode='json') == before_job
+    assert len(provider.calls) == 1
+    assert commit_files(store) == before_files
+
+
+@pytest.mark.anyio
+async def test_upgraded_legacy_cli_job_reports_its_turn_scoped_command_id(project):
+    store, pid, session = project
+    runner, tools, config = stack(project, Provider())
+    arguments = stable_submission(project, config, prompt='legacy job')
+    turn, operation_id = uuid4(), uuid4()
+    call = f'cli:{operation_id}'
+    legacy_command_id = agent_command_id(turn, call)
+    command = parse_command({**arguments, 'projectId': pid, 'commandId': str(legacy_command_id)})
+    receipt = await runner.execute(command, session=session, source='agent', agent_origin=(turn, call))
+    await settled(runner)
+    await runner.close()
+    assert receipt.status == 'accepted' and receipt.commandId == legacy_command_id
+    client = lineage_client(store)
+    [row] = turn_jobs(client, pid, turn)
+    assert (row['commandId'], row['callId'], row['jobId']) == (
+        str(legacy_command_id), call, str(receipt.jobIds[0]),
+    )
+    assert store.receipt(pid, legacy_command_id).jobIds == receipt.jobIds
+    with pytest.raises(ProjectError) as missing:
+        store.receipt(pid, operation_id)
+    assert missing.value.code == 'missing_receipt'
+    messages = [
+        {'id': str(turn), 'role': 'user', 'text': 'legacy'},
+        {'id': str(uuid5(turn, 'assistant')), 'role': 'assistant', 'status': 'stopped',
+         'tools': [{'id': call, 'name': 'opendirector generation submit', 'status': 'complete'}]},
+    ]
+    [inherited] = agent_api.inherited_jobs(messages, str(turn), store.snapshot(pid).jobs)
+    assert inherited['commandId'] == str(legacy_command_id)
 
 
 @pytest.mark.anyio

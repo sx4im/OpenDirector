@@ -212,6 +212,27 @@ def test_revision_snapshots_the_stopped_turns_tool_records(assistant):
     assert [job['commandId'] for job in new_turn['inheritedJobs']] == [expected]
 
 
+def test_inherited_jobs_cli_operation_id_uses_the_operation_uuid():
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    turn = str(uuid4())
+    reply_id = str(agent.uuid5(UUID(turn), 'assistant'))
+    operation_id = uuid4()
+    call_id = f'cli:{operation_id}'
+    messages = [
+        {'id': turn, 'role': 'user', 'text': 'OLD'},
+        {'id': reply_id, 'role': 'assistant', 'status': 'stopped',
+         'tools': [{'id': call_id, 'name': 'opendirector generation submit', 'status': 'complete'}]},
+    ]
+    job = SimpleNamespace(id=uuid4(), agentRunId=turn, agentCallId=call_id, status='succeeded',
+                          asset=None, errorDetails=None)
+    [item] = agent.inherited_jobs(messages, turn, [job])
+    assert item['callId'] == call_id
+    assert item['commandId'] == str(operation_id)
+    assert item['jobId'] == str(job.id)
+
+
 def test_inherited_jobs_resolves_the_job_receipt_by_call_id():
     """The snapshot carries the idempotency key and, when one exists, the job."""
     from types import SimpleNamespace
