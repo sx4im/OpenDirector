@@ -43,7 +43,7 @@ from opendirector.domain.projects import ProjectError
 from opendirector.domain.timeline_errors import timeline_error, timeline_error_message
 from opendirector.domain.library.url_import import url_import_error, url_import_message
 from opendirector.infrastructure.rename import rename_path
-from opendirector.ports.files import CHUNK_BYTES, copy_verified_asset
+from opendirector.ports.files import CHUNK_BYTES, copy_verified_asset, stream_identity
 
 # Set once this process has told the transport how it started, so later requests
 # from the same process are not charged that start-up again.
@@ -1700,11 +1700,9 @@ def _verify_live_import_replay(client, file, operation):
     if created is None:
         return
     asset = client.query("object.get", objectId=created["id"])
-    digest = sha256()
     with file.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    if asset.get("fingerprint") != "sha256:" + digest.hexdigest():
+        fingerprint, _ = stream_identity(stream)
+    if asset.get("fingerprint") != fingerprint:
         from opendirector.agent.gateway import (
             COMMAND_CONFLICT_ZH, _command_conflict_guidance, _command_conflict_receipt_command,
         )
@@ -1738,11 +1736,9 @@ def import_local_file(client, file, kind, name, operation=None, handle=None, *, 
         created = next((item for item in receipt["changed"] if item["objectType"] == "asset"), None)
         if created:
             asset = client.request("GET", client.path(f"/assets/{created['id']}"))
-            digest = sha256()
             with file.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            if asset["fingerprint"] != "sha256:" + digest.hexdigest():
+                fingerprint, _ = stream_identity(stream)
+            if asset["fingerprint"] != fingerprint:
                 raise ProjectError("Operation ID was already used with different file content.", 409, code="command_conflict")
         return receipt
     if previous.status_code != 404:

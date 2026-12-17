@@ -80,11 +80,11 @@ def agent_command_id(run_id: UUID, call_id: str) -> UUID:
 
 
 def agent_call_command_id(run_id: UUID, call_id: str) -> UUID:
-    """Idempotency key for one Agent tool call across transports.
+    """Idempotency key for one Agent tool call on the live CLI path.
 
-    A business CLI call carries its caller-supplied operation UUID as ``cli:<uuid>``;
-    keeping that UUID lets the same operation replay across turns and match the HTTP
-    path. Other calls, and malformed CLI call IDs, remain turn-scoped UUID5 identities.
+    A live CLI business call carries its caller-supplied operation UUID as
+    ``cli:<uuid>``; keeping that UUID lets the same command replay across turns.
+    Other calls, and malformed CLI call IDs, remain turn-scoped UUID5 identities.
     """
     if call_id.startswith('cli:'):
         try:
