@@ -6,6 +6,7 @@ a restart. Provider doubles only; nothing leaves the process.
 """
 import asyncio
 import json
+import threading
 from uuid import UUID, uuid4, uuid5
 
 from fastapi.testclient import TestClient
@@ -344,6 +345,44 @@ async def test_concurrent_cli_generation_submit_keeps_one_failed_job(
     assert after.model_dump(mode='json') == before_job
     assert len(provider.calls) == 1
     assert commit_files(store) == before_files
+
+
+@pytest.mark.anyio
+async def test_concurrent_cli_generation_submit_different_input_conflicts(project):
+    store, pid, session = project
+    validated, release = threading.Event(), threading.Event()
+
+    class BlockingProvider(Provider):
+        def validate(self, kind, config):
+            validated.set()
+            if not release.wait(5):
+                raise TimeoutError('validation release timed out')
+
+    provider = BlockingProvider()
+    runner, tools, config = stack(project, provider)
+    arguments = stable_submission(project, config, prompt='concurrent conflict')
+    operation_id = uuid4()
+    call = f'cli:{operation_id}'
+    first_arguments = {**arguments, 'payload': {**arguments['payload'], 'adoptionPolicy': 'if_current'}}
+    second_arguments = {**arguments, 'payload': {**arguments['payload'], 'adoptionPolicy': 'candidate_only'}}
+    first_command = parse_command({**first_arguments, 'projectId': pid, 'commandId': str(operation_id)})
+    second_command = parse_command({**second_arguments, 'projectId': pid, 'commandId': str(operation_id)})
+    first_task = asyncio.create_task(
+        runner.execute(first_command, session=session, source='agent', agent_origin=(uuid4(), call)))
+    try:
+        assert await asyncio.to_thread(validated.wait, 5)
+        with pytest.raises(ProjectError) as conflict:
+            await runner.execute(second_command, session=session, source='agent', agent_origin=(uuid4(), call))
+        assert (conflict.value.status, conflict.value.code) == (409, 'command_conflict')
+    finally:
+        release.set()
+    first = await first_task
+    await settled(runner)
+    await runner.close()
+    assert first.status == 'accepted' and first.commandId == operation_id
+    [job] = store.snapshot(pid).jobs
+    assert job.adoptionPolicy == 'if_current'
+    assert len(provider.calls) == 1
 
 
 @pytest.mark.anyio

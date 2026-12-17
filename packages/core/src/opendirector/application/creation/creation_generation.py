@@ -942,9 +942,12 @@ class CreationGeneration(GenerationRuntime):
                                   pipelineExecutionId=execution['executionId'])
         if command.type == 'generation.submit':
             key = (str(command.projectId), str(command.commandId))
+            fingerprint = command_fingerprint(command)
             active = self.accepting.get(key)
-            if active is not None and not active.done():
-                return await asyncio.shield(active)
+            if active is not None and not active[1].done():
+                if active[0] != fingerprint:
+                    raise ProjectError('该 commandId 已用于不同输入，请使用新的命令标识。', 409, code='command_conflict')
+                return await asyncio.shield(active[1])
             async def submit():
                 try:
                     replay = await retry_storage_lock(self.projects.replay, command)
@@ -960,10 +963,9 @@ class CreationGeneration(GenerationRuntime):
                     return receipt
                 finally:
                     self.accepting.pop(key, None)
-            # Register the shared continuation before any await so concurrent retries join it.
             continuation = asyncio.create_task(submit())
             continuation.add_done_callback(lambda future: future.exception() if not future.cancelled() else None)
-            self.accepting[key] = continuation
+            self.accepting[key] = (fingerprint, continuation)
             return await asyncio.shield(continuation)
         if command.type not in {'job.cancel', 'job.recover'}:
             raise ProjectError('无效的任务命令。')
@@ -1247,7 +1249,7 @@ class CreationGeneration(GenerationRuntime):
         """Wait for an already accepted submission continuation before control."""
         pending = self.accepting.get((str(project_id),str(command_id)))
         if pending:
-            await asyncio.shield(pending)
+            await asyncio.shield(pending[1])
 
     async def cancel(self, project_id, job_id, session):
         self.cancelled.add(job_id)
@@ -1293,7 +1295,7 @@ class CreationGeneration(GenerationRuntime):
                         await self.recover(project['id'], str(job.id))
 
     async def close(self):
-        await asyncio.gather(*list(self.accepting.values()), return_exceptions=True)
+        await asyncio.gather(*(task for _, task in self.accepting.values()), return_exceptions=True)
         workers = list(self.jobs.values())
         for worker in workers:
             if not any(key in self.committing and value is worker for key, value in self.jobs.items()):
